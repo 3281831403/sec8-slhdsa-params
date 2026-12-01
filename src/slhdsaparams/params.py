@@ -48,21 +48,19 @@ def parameters(name=DEFAULT_SET):
     """Return the parameter set together with every derived object size."""
     if name not in SETS:
         raise ValueError(ERROR)
-    requested = SETS[name]
-    n = requested["n"]
-    family = "SLH-DSA-SHA2-128s" if n == 16 else "SLH-DSA-SHA2-256s"
-    entry = SETS[family]
+    entry = SETS[name]
+    n = entry["n"]
     fors_len, auth_len = _body(entry)
     return {
         "name": name,
-        "n": entry["n"],
+        "n": n,
         "h": entry["h"],
         "d": entry["d"],
         "a": entry["a"],
         "k": entry["k"],
         "w": entry["w"],
-        "pk_len": 2 * entry["n"],
-        "sk_len": 4 * entry["n"],
+        "pk_len": 2 * n,
+        "sk_len": 4 * n,
         "sig_len": _sig_len(entry),
         "fors_len": fors_len,
         "auth_len": auth_len,
@@ -85,11 +83,13 @@ def keygen(seed, name=DEFAULT_SET):
 def decode_public_key(pk):
     """Split a public key into its n byte seed and n byte root."""
     data = bytes(pk)
-    if not data or len(data) % 2:
+    # Clause 7.1: the key is n bytes of seed plus n bytes of root, and its
+    # length may only be 32 or 64.  Any other length is refused outright: the
+    # strength must never be inferred from half the length, and fourfold keys
+    # are not accepted.
+    if len(data) not in (32, 64):
         raise ValueError(ERROR)
     n = len(data) // 2
-    if n not in STRENGTHS:
-        raise ValueError(ERROR)
     return {"n": n, "strength": STRENGTHS[n], "seed": data[:n], "root": data[n:]}
 
 
@@ -98,13 +98,17 @@ def hypertree_layers(index, name=DEFAULT_SET):
     table = parameters(name)
     step = table["step"]
     number = int(index)
-    if number < 0:
+    # Clause 7.4: the global index must fit in h bits; exactly 2 ** h is
+    # already out of range.
+    if number < 0 or number >= (1 << table["h"]):
         raise ValueError(ERROR)
     layers = []
     rest = number
-    mask = 1 << step
+    leaf_mask = (1 << step) - 1
     for layer in range(table["layers"]):
-        leaf = rest & mask
+        # Clause 7.5: each layer consumes h // d bits of the leaf index, from
+        # the leaf layer upward; the remaining upper bits are the tree index.
+        leaf = rest & leaf_mask
         tree = rest >> step
         layers.append({"layer": layer, "tree": tree, "leaf": leaf})
         rest = tree
@@ -115,22 +119,25 @@ def decode_signature(signature, name=None):
     """Split a signature into index, R, fors blocks, tag and auth path."""
     data = bytes(signature)
     if name is None:
+        # Clause 7.3: the parameter set is determined uniquely by the total
+        # signature length, so the match has to be exact.  Clause 7.2: trailing
+        # bytes must never be silently ignored.
         for candidate, entry in SETS.items():
-            if _sig_len(entry) <= len(data):
+            if _sig_len(entry) == len(data):
                 name = candidate
                 break
         else:
             raise ValueError(ERROR)
     table = parameters(name)
     n = table["n"]
-    if len(data) < table["sig_len"]:
-        raise ValueError(ERROR)
-    if len(data) < 8 + n:
+    # Clause 7.2: the total length must equal the parameter set's signature
+    # length exactly, no short objects and no surplus tail.
+    if len(data) != table["sig_len"]:
         raise ValueError(ERROR)
     index = int.from_bytes(data[:8], "big")
     r = data[8 : 8 + n]
     pos = 8 + n
-    fors_len = table["k"] * table["a"] * n
+    fors_len = table["k"] * (table["a"] + 1) * n
     fors = data[pos : pos + fors_len]
     pos += fors_len
     tag = data[pos : pos + n]
@@ -201,6 +208,9 @@ def verification_error(public_key, message, signature, policy="strict"):
     """Return the first violated rule as a (stage, reason) pair, else settle."""
     if policy not in ("strict", "compatible"):
         raise ValueError(ERROR)
+    # Clause 7.8: the stage order is fixed as parse_pk, parse_sig, index,
+    # auth, tag, policy, settle.  The earliest failing stage wins, so no later
+    # stage is evaluated once an earlier one refused the object.
     try:
         decoded = decode_public_key(public_key)
     except ValueError:
@@ -211,19 +221,24 @@ def verification_error(public_key, message, signature, policy="strict"):
     except ValueError:
         return ("parse_sig", "malformed_signature")
     table = parameters(parsed["name"])
+    # Clause 7.3: keys and signatures of different parameter sets never mix;
+    # a different n is refused here, before the index is inspected.
     if table["n"] != n:
         return ("parse_sig", "parameter_mismatch")
-    if parsed["index"] >= (1 << (table["h"] + 1)):
+    # Clause 7.4: index strictly below 2 ** h; equality is already out of
+    # bounds.
+    if parsed["index"] >= (1 << table["h"]):
         return ("index", "index_range")
-    auth_len = len(parsed["auth"])
-    if auth_len % n:
+    # Clause 7.6: exactly h authentication nodes, h // d per hypertree layer.
+    auth = parsed["auth"]
+    if len(auth) != table["auth_len"] or len(auth) % n:
         return ("auth", "auth_path")
-    nodes = [parsed["auth"][i * n : (i + 1) * n] for i in range(auth_len // n)]
+    nodes = [auth[i * n : (i + 1) * n] for i in range(table["h"])]
     if len(nodes) != table["h"]:
         return ("auth", "auth_path")
-    if policy == "strict" and not any(node == bytes(n) for node in nodes):
-        return ("policy", "empty_auth_node")
     digest = _h(bytes(message))
+    # Clause 7.7: the tag binds the public key, message digest, index, random
+    # value and the FORS blocks, and the comparison covers the whole tag.
     expected = _tag(
         bytes(public_key),
         digest,
@@ -232,8 +247,13 @@ def verification_error(public_key, message, signature, policy="strict"):
         parsed["fors"],
         n,
     )
-    if expected[:4] != parsed["tag"][:4]:
+    if expected != parsed["tag"]:
         return ("tag", "tag_mismatch")
+    # Clause 7.9: strict mode refuses an all zero authentication node, while
+    # compatible mode tolerates empty nodes.  The policy is judged only after
+    # the tag check has passed.
+    if policy == "strict" and any(node == bytes(n) for node in nodes):
+        return ("policy", "empty_auth_node")
     return ("settle", "")
 
 
@@ -262,10 +282,12 @@ def open_verification_session(public_key, message, signature, policy="strict"):
     """Run every verification stage and publish the trail it walked."""
     stages = ["parse_pk", "parse_sig", "index", "auth", "tag", "policy", "settle"]
     stage, reason = verification_error(public_key, message, signature, policy)
+    # Clause 7.10: a failed stage rolls back completely, so the session reports
+    # the refusing stage instead of a fabricated settle or accepted marker.
     return {
         "valid": stage == "settle",
         "state": "accepted" if stage == "settle" else "rejected",
-        "stage": "settle",
+        "stage": stage,
         "reason": reason,
         "name": _name_of(public_key, signature),
         "stages": stages,
